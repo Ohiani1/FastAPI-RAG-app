@@ -7,8 +7,9 @@ and never imports a provider SDK directly, so switching providers is one env var
 
 from __future__ import annotations
 
+from collections.abc import Iterator
 from dataclasses import dataclass
-from typing import Protocol
+from typing import Protocol, Union
 
 from common.config import LLM_MODEL, LLM_PROVIDER
 
@@ -24,8 +25,14 @@ class LLMResponse:
     output_tokens: int
 
 
+# stream() yields text pieces as they arrive, then one final LLMResponse with the full
+# text and token usage.
+StreamItem = Union[str, LLMResponse]
+
+
 class LLM(Protocol):
     def complete(self, system: str, messages: list[dict], max_tokens: int = 1024) -> LLMResponse: ...
+    def stream(self, system: str, messages: list[dict], max_tokens: int = 1024) -> Iterator[StreamItem]: ...
 
 
 class AnthropicLLM:
@@ -41,6 +48,18 @@ class AnthropicLLM:
         text = "".join(b.text for b in resp.content if b.type == "text")
         return LLMResponse(text, self.model, resp.usage.input_tokens, resp.usage.output_tokens)
 
+    def stream(self, system, messages, max_tokens=1024):
+        extra = {"system": system} if system else {}
+        parts = []
+        with self.client.messages.stream(
+            model=self.model, messages=messages, max_tokens=max_tokens, **extra,
+        ) as s:
+            for text in s.text_stream:
+                parts.append(text)
+                yield text
+            usage = s.get_final_message().usage
+        yield LLMResponse("".join(parts), self.model, usage.input_tokens, usage.output_tokens)
+
 
 class OpenAILLM:
     def __init__(self, model: str):
@@ -55,6 +74,23 @@ class OpenAILLM:
         )
         return LLMResponse(resp.choices[0].message.content or "", self.model,
                            resp.usage.prompt_tokens, resp.usage.completion_tokens)
+
+    def stream(self, system, messages, max_tokens=1024):
+        resp = self.client.chat.completions.create(
+            model=self.model,
+            messages=([{"role": "system", "content": system}] if system else []) + messages,
+            max_completion_tokens=max_tokens,
+            stream=True,
+            stream_options={"include_usage": True},
+        )
+        parts, tok_in, tok_out = [], 0, 0
+        for chunk in resp:
+            if chunk.choices and chunk.choices[0].delta.content:
+                parts.append(chunk.choices[0].delta.content)
+                yield chunk.choices[0].delta.content
+            if chunk.usage:
+                tok_in, tok_out = chunk.usage.prompt_tokens, chunk.usage.completion_tokens
+        yield LLMResponse("".join(parts), self.model, tok_in, tok_out)
 
 
 def make_llm(provider: str, model: str = "") -> LLM:

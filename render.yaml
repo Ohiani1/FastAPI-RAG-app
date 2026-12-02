@@ -1,0 +1,53 @@
+# Render Blueprint: the FastAPI backend (web service) + the Next.js frontend (static site).
+# In Render: New > Blueprint > pick this repo. Values marked `sync: false` are asked for
+# when you create the Blueprint; set them in the Render dashboard afterwards to change them.
+
+services:
+  # ---------- API ----------
+  - type: web
+    name: askdocs-api
+    runtime: python
+    plan: free                      # sleeps after ~15 min idle; first request then takes ~1 min
+    buildCommand: pip install -r requirements.txt
+    startCommand: uvicorn api.main:app --host 0.0.0.0 --port $PORT
+    healthCheckPath: /health
+    envVars:
+      - key: PYTHON_VERSION
+        value: "3.13.3"
+      - key: DATABASE_URL           # Supabase session pooler URL (same as your local .env)
+        sync: false
+      - key: OPENAI_API_KEY         # question embeddings
+        sync: false
+      - key: ANTHROPIC_API_KEY      # answers
+        sync: false
+      - key: ALLOWED_ORIGINS        # the static site's URL, e.g. https://askdocs-web.onrender.com
+        sync: false
+      - key: ADMIN_TOKEN            # for GET /admin/feedback (send as X-Admin-Token)
+        generateValue: true
+      - key: RETRIEVAL_MODE
+        value: vector
+      # Cohere trial keys are rate-limited (10/min) and not meant for production use.
+      # Switch to `cohere` and add COHERE_API_KEY once you have a production key.
+      - key: RERANKER
+        value: none
+      - key: RATE_LIMIT_PER_10MIN
+        value: "20"
+      - key: MIN_SIMILARITY
+        value: "0.30"
+      - key: LLM_PRICE_IN_PER_M     # for cost tracking; copy from your provider's pricing page
+        sync: false
+      - key: LLM_PRICE_OUT_PER_M
+        sync: false
+
+  # ---------- Frontend ----------
+  - type: web
+    name: askdocs-web
+    runtime: static
+    rootDir: web
+    buildCommand: npm ci && npm run build
+    staticPublishPath: out
+    envVars:
+      - key: NODE_VERSION
+        value: "22"
+      - key: NEXT_PUBLIC_API_URL    # the API's URL, e.g. https://askdocs-api.onrender.com
+        sync: false

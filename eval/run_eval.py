@@ -89,7 +89,8 @@ def run_one(q: dict, args) -> dict:
 
     if args.answer or args.judge:
         # The LLM sees the same TOP_K chunks a real user request would get.
-        answer = generate(q["question"], chunks[:TOP_K], None, embed_tokens, retrieval_ms)
+        answer = generate(q["question"], chunks[:TOP_K], None, embed_tokens, retrieval_ms,
+                          reranker=args.reranker)
         row["result"] = to_dict(answer)
         if args.judge:
             from eval.judge import judge

@@ -35,6 +35,18 @@ RERANK_CANDIDATES = int(os.environ.get("RERANK_CANDIDATES", "30"))  # chunks sen
 RERANK_PRICE_PER_SEARCH = float(os.environ.get("RERANK_PRICE_PER_SEARCH", "0"))  # USD, Cohere
 
 TOP_K = int(os.environ.get("TOP_K", "6"))
-# If the best chunk's cosine similarity is below this, answer "not found" without calling
-# the LLM. 0 disables it; tune it on your eval set later.
-MIN_SIMILARITY = float(os.environ.get("MIN_SIMILARITY", "0"))
+# "I don't know" gates, checked before calling the LLM:
+#  MIN_SIMILARITY   - best cosine similarity among retrieved chunks. Eval data showed cosine
+#                     can't separate answerable from unanswerable questions, so this is only a
+#                     floor for clearly off-topic questions (lowest answerable in eval: 0.37).
+#  MIN_RERANK_SCORE - top reranker relevance score (0-1, Cohere). 0 = off. Pick a value with
+#                     `python -m eval.calibrate_threshold <results file>`.
+MIN_SIMILARITY = float(os.environ.get("MIN_SIMILARITY", "0.30"))
+MIN_RERANK_SCORE = float(os.environ.get("MIN_RERANK_SCORE", "0"))
+
+# Web API
+ALLOWED_ORIGINS = [o.strip() for o in
+                   os.environ.get("ALLOWED_ORIGINS", "http://localhost:3000").split(",") if o.strip()]
+ADMIN_TOKEN = os.environ.get("ADMIN_TOKEN", "")          # empty = admin endpoints disabled
+RATE_LIMIT_PER_10MIN = int(os.environ.get("RATE_LIMIT_PER_10MIN", "20"))  # per client IP, 0 = off
+HISTORY_MESSAGES = int(os.environ.get("HISTORY_MESSAGES", "6"))  # earlier turns sent to the LLM
