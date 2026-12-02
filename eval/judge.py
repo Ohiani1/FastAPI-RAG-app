@@ -36,7 +36,7 @@ Score each from 1 (worst) to 5 (best):
   Score 1 if there are no citations at all.
 
 Reply with JSON only:
-{{"relevance": n, "groundedness": n, "citations": n, "reason": "one or two sentences"}}
+{{"relevance": n, "groundedness": n, "citations": n, "reason": "at most 25 words"}}
 
 === Question
 {question}
@@ -57,7 +57,7 @@ hallucinated = true if the answer gives instructions, APIs, or code that are not
 excerpts (for example, inventing a FastAPI feature or explaining how to set up the tool).
 
 Reply with JSON only:
-{{"declined": true or false, "hallucinated": true or false, "reason": "one sentence"}}
+{{"declined": true or false, "hallucinated": true or false, "reason": "at most 25 words"}}
 
 === Question
 {question}
@@ -88,12 +88,18 @@ def _parse(text: str) -> dict:
 
 def judge(question: str, answer: str, chunks: list[Retrieved], answerable: bool) -> dict:
     prompt = ANSWERABLE_PROMPT if answerable else UNANSWERABLE_PROMPT
-    resp = _get_judge().complete("", [{"role": "user", "content": prompt.format(
-        question=question, context=format_context(chunks) or "(none)", answer=answer)}],
-        max_tokens=300)
-    data = _parse(resp.text)
+    content = prompt.format(question=question, context=format_context(chunks) or "(none)",
+                            answer=answer)
+    # Retry: an occasional empty or cut-off reply would otherwise count as a FAIL.
+    data, raw = {}, ""
+    for _ in range(3):
+        resp = _get_judge().complete("", [{"role": "user", "content": content}], max_tokens=1000)
+        raw = resp.text
+        data = _parse(raw)
+        if data:
+            break
     if not data:
-        return {"error": "unparseable judge output", "raw": resp.text[:300], "pass": False}
+        return {"error": "unparseable judge output", "raw": raw[:300], "pass": False}
     if answerable:
         for key in ("relevance", "groundedness", "citations"):
             data[key] = int(data.get(key, 0))
