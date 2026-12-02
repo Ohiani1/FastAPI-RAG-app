@@ -6,6 +6,10 @@ Evaluate the RAG pipeline on the eval questions.
     python -m eval.run_eval --judge --label "baseline"       # + LLM judge, record the run
     python -m eval.run_eval --report                         # print the README results table
 
+Experiments (flags override RETRIEVAL_MODE / RERANKER in .env for one run):
+    python -m eval.run_eval --mode hybrid --judge --label "hybrid (RRF)"
+    python -m eval.run_eval --mode hybrid --reranker cohere --judge --label "hybrid + Cohere rerank"
+
 Questions come from eval/questions.jsonl and eval/extra_questions.jsonl.
 "expected_pages": [] marks a question the docs don't answer.
 
@@ -34,7 +38,8 @@ from api.rag import generate, to_dict
 from api.retrieval import retrieve
 from common.db import close_pool
 from common.config import (EMBED_PRICE_PER_M, EMBEDDING_MODEL, LLM_MODEL, LLM_PRICE_IN_PER_M,
-                           LLM_PRICE_OUT_PER_M, LLM_PROVIDER, TOP_K)
+                           LLM_PRICE_OUT_PER_M, LLM_PROVIDER, RERANK_MODEL,
+                           RERANK_PRICE_PER_SEARCH, RERANKER, RETRIEVAL_MODE, TOP_K)
 from ingest.chunker import DOCS_ROOT
 
 QUESTION_FILES = [Path("eval/questions.jsonl"), Path("eval/extra_questions.jsonl")]
@@ -74,7 +79,7 @@ def run_one(q: dict, args) -> dict:
     expected = q.get("expected_pages", [])
     k = max(args.k, TOP_K)
     t0 = time.perf_counter()
-    chunks, embed_tokens = retrieve(q["question"], k)
+    chunks, embed_tokens = retrieve(q["question"], k, args.mode, args.reranker)
     retrieval_ms = (time.perf_counter() - t0) * 1000
 
     pages = [c.page_path for c in chunks]
@@ -101,7 +106,7 @@ def pct(values, p):
     return s[min(len(s) - 1, int(round(p / 100 * (len(s) - 1))))]
 
 
-def summarize(rows: list[dict]) -> dict:
+def summarize(rows: list[dict], rerank_cost: float = 0.0) -> dict:
     ans = [r for r in rows if r["expected_pages"]]
     unans = [r for r in rows if not r["expected_pages"]]
     m = {"n_answerable": len(ans), "n_unanswerable": len(unans)}
@@ -124,9 +129,10 @@ def summarize(rows: list[dict]) -> dict:
         m["avg_input_tokens"], m["avg_output_tokens"] = round(tok_in), round(tok_out)
         if LLM_PRICE_IN_PER_M or LLM_PRICE_OUT_PER_M:
             m["cost_per_query"] = (tok_in * LLM_PRICE_IN_PER_M + tok_out * LLM_PRICE_OUT_PER_M
-                                   + tok_emb * EMBED_PRICE_PER_M) / 1_000_000
+                                   + tok_emb * EMBED_PRICE_PER_M) / 1_000_000 + rerank_cost
 
     if rows and "judge" in rows[0]:
+        m["judge_errors"] = sum(1 for r in rows if "error" in r["judge"])
         ja = [r["judge"] for r in ans]
         m["answer_pass"] = sum(1 for j in ja if j.get("pass")) / max(len(ja), 1)
         for key in ("relevance", "groundedness", "citations"):
@@ -158,6 +164,9 @@ def print_summary(m: dict) -> None:
               f"false not-found (answerable): {fmt(m['false_not_found'])}")
         if "recent_pass" in m:
             print(f"  recent-page questions: pass {fmt(m['recent_pass'])}")
+        if m.get("judge_errors"):
+            print(f"  WARNING: {m['judge_errors']} judge replies could not be parsed and count as FAIL."
+                  f" Re-run them with: python -m eval.rejudge <results file>")
     elif "false_not_found" in m:
         print(f"Answers:    false not-found {fmt(m['false_not_found'])}  (add --judge for quality scores)")
     if "p50_ms" in m:
@@ -169,19 +178,27 @@ def print_summary(m: dict) -> None:
 
 # ---------- run log and README table ----------
 
-CSV_FIELDS = ["timestamp", "label", "llm", "embedding", "top_k", "n_answerable", "n_unanswerable",
+CSV_FIELDS = ["timestamp", "label", "retrieval", "llm", "embedding", "top_k", "n_answerable", "n_unanswerable",
               "hit@1", "hit@3", "hit@5", "hit@10", "mrr", "recent_hit@5", "answer_pass", "relevance",
               "groundedness", "citations", "correct_decline", "false_not_found", "recent_pass",
-              "cost_per_query", "p50_ms", "p95_ms", "results_file"]
+              "cost_per_query", "p50_ms", "p95_ms", "results_file", "judge_errors"]
 
 
-def record_run(label: str, m: dict, results_file: Path) -> None:
-    new = not RUNS_CSV.exists()
-    with RUNS_CSV.open("a", newline="") as f:
+def record_run(label: str, retrieval: str, m: dict, results_file: Path) -> None:
+    old_rows = []
+    if RUNS_CSV.exists():
+        with RUNS_CSV.open() as f:
+            reader = csv.DictReader(f)
+            if reader.fieldnames != CSV_FIELDS:      # columns changed: rewrite with new header
+                old_rows = list(reader)
+    mode = "w" if old_rows or not RUNS_CSV.exists() else "a"
+    with RUNS_CSV.open(mode, newline="") as f:
         w = csv.DictWriter(f, fieldnames=CSV_FIELDS, extrasaction="ignore")
-        if new:
+        if mode == "w":
             w.writeheader()
+            w.writerows(old_rows)
         w.writerow({**m, "timestamp": f"{datetime.now():%Y-%m-%d %H:%M}", "label": label,
+                    "retrieval": retrieval,
                     "llm": f"{LLM_PROVIDER}:{LLM_MODEL or 'default'}", "embedding": EMBEDDING_MODEL,
                     "top_k": TOP_K, "results_file": results_file.name})
 
@@ -194,11 +211,11 @@ def print_report() -> None:
     def cell(r, key, kind="pct"):
         return fmt(float(r[key]), kind) if r.get(key) else "-"
 
-    print("| Run | Questions | hit@5 | hit@10 | MRR | Answer pass | Groundedness | "
+    print("| Run | Retrieval | Questions | hit@5 | hit@10 | MRR | Answer pass | Groundedness | "
           "Correct declines | Cost/query | p50 | p95 |")
-    print("|---|---|---|---|---|---|---|---|---|---|---|")
+    print("|---|---|---|---|---|---|---|---|---|---|---|---|")
     for r in rows:
-        print(f"| {r['label']} | {r['n_answerable']}+{r['n_unanswerable']} | {cell(r, 'hit@5')} | "
+        print(f"| {r['label']} | {r.get('retrieval') or 'vector'} | {r['n_answerable']}+{r['n_unanswerable']} | {cell(r, 'hit@5')} | "
               f"{cell(r, 'hit@10')} | {cell(r, 'mrr', 'num')} | {cell(r, 'answer_pass')} | "
               f"{cell(r, 'groundedness', 'num')} | {cell(r, 'correct_decline')} | "
               f"{cell(r, 'cost_per_query', 'usd')} | {cell(r, 'p50_ms', 'ms')} | {cell(r, 'p95_ms', 'ms')} |")
@@ -214,14 +231,20 @@ def main() -> None:
     ap.add_argument("--report", action="store_true", help="print the README results table")
     ap.add_argument("--k", type=int, default=10, help="retrieval depth for hit@k")
     ap.add_argument("--workers", type=int, default=4, help="questions processed in parallel")
+    ap.add_argument("--mode", choices=["vector", "hybrid"], default=RETRIEVAL_MODE,
+                    help="retrieval mode (default from RETRIEVAL_MODE in .env)")
+    ap.add_argument("--reranker", choices=["none", "cohere", "bge"], default=RERANKER,
+                    help="reranker (default from RERANKER in .env)")
     args = ap.parse_args()
+    retrieval = args.mode + ("" if args.reranker == "none" else
+                             f"+{args.reranker}:{RERANK_MODEL or 'default'}")
 
     if args.report:
         print_report()
         return
 
     questions = load_questions()
-    print(f"running {len(questions)} questions...")
+    print(f"running {len(questions)} questions  (retrieval: {retrieval})...")
     try:
         with ThreadPoolExecutor(max_workers=args.workers) as pool:
             rows = list(pool.map(lambda q: run_one(q, args), questions))
@@ -240,7 +263,7 @@ def main() -> None:
             line += f"  found={r['result']['found']}"
         print(line)
 
-    m = summarize(rows)
+    m = summarize(rows, RERANK_PRICE_PER_SEARCH if args.reranker == "cohere" else 0.0)
     print_summary(m)
 
     RESULTS_DIR.mkdir(parents=True, exist_ok=True)
@@ -249,7 +272,7 @@ def main() -> None:
     out.write_text("".join(json.dumps(r) + "\n" for r in rows))
     print(f"\nsaved {out}")
     if args.label:
-        record_run(args.label, m, out)
+        record_run(args.label, retrieval, m, out)
         print(f"recorded as '{args.label}' in {RUNS_CSV}  (see it with --report)")
 
 
