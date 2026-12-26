@@ -3,13 +3,21 @@ FastAPI service.
 
     uvicorn api.main:app --reload
 
+Every route is served both at the root (/ask/stream) and under /api (/api/ask/stream).
+The /api form is what the deployed site uses: CloudFront (or nginx in docker-compose)
+sends /api/* to this service and everything else to the static frontend, so the browser
+talks to a single origin.
+
 Endpoints
   POST /ask/stream      streamed answer (Server-Sent Events): sources -> token... -> done
   POST /ask             the same answer as one JSON response
   POST /feedback        thumbs up/down (+ optional comment) for an answer
-  GET  /admin/feedback  recent feedback with the question and answer (needs X-Admin-Token)
   GET  /meta            docs version and retrieval settings, shown in the UI
   GET  /health
+  Admin (header X-Admin-Token: $ADMIN_TOKEN):
+  GET  /admin/stats     cost per query, p50/p95 latency, volume, feedback counts
+  GET  /admin/queries   recent questions with latency and cost
+  GET  /admin/feedback  recent feedback with the question and answer
 """
 
 from __future__ import annotations
@@ -22,13 +30,13 @@ from collections import defaultdict, deque
 from contextlib import asynccontextmanager
 from typing import Literal
 
-from fastapi import Depends, FastAPI, Header, HTTPException, Request
+from fastapi import APIRouter, Depends, FastAPI, Header, HTTPException, Query, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field
 
 from api.rag import answer_question, stream_answer, to_dict
-from api.store import list_feedback, log_query, save_feedback
+from api.store import list_feedback, log_query, recent_queries, save_feedback, usage_stats
 from common.config import (ADMIN_TOKEN, ALLOWED_ORIGINS, HISTORY_MESSAGES, RATE_LIMIT_PER_10MIN,
                            RERANKER, RETRIEVAL_MODE)
 from common.db import apply_schema, close_pool, get_pool
@@ -50,6 +58,7 @@ async def lifespan(app: FastAPI):
 app = FastAPI(title="Ask the FastAPI Docs", lifespan=lifespan)
 app.add_middleware(CORSMiddleware, allow_origins=ALLOWED_ORIGINS,
                    allow_methods=["GET", "POST"], allow_headers=["*"])
+router = APIRouter()
 
 
 # ---------- rate limiting (in memory, per client IP) ----------
@@ -59,11 +68,22 @@ _hits: dict[str, deque] = defaultdict(deque)
 _hits_lock = threading.Lock()
 
 
+def client_ip(request: Request) -> str:
+    # Behind CloudFront: CloudFront-Viewer-Address is set by CloudFront itself ("ip:port"),
+    # so a visitor can't fake it the way they can prepend values to X-Forwarded-For.
+    viewer = request.headers.get("cloudfront-viewer-address", "")
+    if viewer:
+        return viewer.rsplit(":", 1)[0]
+    forwarded = request.headers.get("x-forwarded-for", "")
+    if forwarded:
+        return forwarded.split(",")[0].strip()
+    return request.client.host if request.client else "unknown"
+
+
 def rate_limit(request: Request) -> None:
     if RATE_LIMIT_PER_10MIN <= 0:
         return
-    forwarded = request.headers.get("x-forwarded-for", "")
-    ip = forwarded.split(",")[0].strip() or (request.client.host if request.client else "unknown")
+    ip = client_ip(request)
     now, window = time.monotonic(), 600
     with _hits_lock:
         q = _hits[ip]
@@ -73,6 +93,11 @@ def rate_limit(request: Request) -> None:
             raise HTTPException(429, f"Limit of {RATE_LIMIT_PER_10MIN} questions per 10 minutes "
                                      "reached. Try again in a few minutes.")
         q.append(now)
+
+
+def require_admin(x_admin_token: str = Header(default="")) -> None:
+    if not ADMIN_TOKEN or x_admin_token != ADMIN_TOKEN:
+        raise HTTPException(404)   # 404, not 401: don't advertise that the endpoint exists
 
 
 # ---------- models ----------
@@ -98,12 +123,12 @@ class FeedbackRequest(BaseModel):
 
 # ---------- endpoints ----------
 
-@app.get("/health")
+@router.get("/health")
 def health():
     return {"status": "ok"}
 
 
-@app.get("/meta")
+@router.get("/meta")
 def meta():
     with get_pool().connection() as conn:
         row = conn.execute("select version, count(*), count(distinct page_path) from chunks "
@@ -112,7 +137,7 @@ def meta():
             "pages": row[2] if row else 0, "retrieval": RETRIEVAL}
 
 
-@app.post("/ask", dependencies=[Depends(rate_limit)])
+@router.post("/ask", dependencies=[Depends(rate_limit)])
 def ask(req: AskRequest):
     # Plain `def`: the DB and LLM clients are synchronous, so FastAPI runs this in a thread pool.
     history = req.trimmed_history()
@@ -129,7 +154,7 @@ def _sse(event: str, data: dict) -> str:
     return f"event: {event}\ndata: {json.dumps(data, default=str)}\n\n"
 
 
-@app.post("/ask/stream", dependencies=[Depends(rate_limit)])
+@router.post("/ask/stream", dependencies=[Depends(rate_limit)])
 def ask_stream(req: AskRequest):
     history = req.trimmed_history()
 
@@ -160,16 +185,27 @@ def ask_stream(req: AskRequest):
                              headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"})
 
 
-@app.post("/feedback")
+@router.post("/feedback")
 def feedback(req: FeedbackRequest):
     if not save_feedback(req.query_id, req.rating, req.comment):
         raise HTTPException(404, "Unknown query_id")
     return {"status": "saved"}
 
 
-@app.get("/admin/feedback")
-def admin_feedback(x_admin_token: str = Header(default=""), limit: int = 50,
-                   rating: Literal[-1, 1] | None = None):
-    if not ADMIN_TOKEN or x_admin_token != ADMIN_TOKEN:
-        raise HTTPException(404)
+@router.get("/admin/stats", dependencies=[Depends(require_admin)])
+def admin_stats(days: int = Query(7, ge=1, le=90)):
+    return usage_stats(days)
+
+
+@router.get("/admin/queries", dependencies=[Depends(require_admin)])
+def admin_queries(limit: int = Query(50, ge=1, le=500)):
+    return recent_queries(limit)
+
+
+@router.get("/admin/feedback", dependencies=[Depends(require_admin)])
+def admin_feedback(limit: int = Query(50, ge=1, le=500), rating: Literal[-1, 1] | None = None):
     return list_feedback(limit, rating)
+
+
+app.include_router(router)
+app.include_router(router, prefix="/api")

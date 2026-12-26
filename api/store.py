@@ -57,3 +57,82 @@ def list_feedback(limit: int = 50, rating: int | None = None) -> list[dict]:
     keys = ["created_at", "rating", "comment", "query_id", "question", "answer", "found", "cited"]
     return [dict(zip(keys, r)) | {"created_at": r[0].isoformat(), "query_id": str(r[3])}
             for r in rows]
+
+
+def _num(v, digits=None):
+    if v is None:
+        return None
+    v = float(v)
+    return round(v, digits) if digits is not None else v
+
+
+def usage_stats(days: int = 7) -> dict:
+    """Cost per query, latency percentiles, volume and feedback for the last `days` days."""
+    params = {"days": days}
+    with get_pool().connection() as conn:
+        s = conn.execute(
+            """
+            select count(*),
+                   coalesce(sum(cost_usd), 0), avg(cost_usd),
+                   percentile_cont(0.5)  within group (order by total_ms),
+                   percentile_cont(0.95) within group (order by total_ms),
+                   percentile_cont(0.5)  within group (order by first_token_ms),
+                   percentile_cont(0.95) within group (order by first_token_ms),
+                   avg(retrieval_ms),
+                   coalesce(sum(input_tokens), 0), coalesce(sum(output_tokens), 0),
+                   avg(case when found then 0 else 1 end)
+            from queries
+            where created_at > now() - make_interval(days => %(days)s)
+            """, params).fetchone()
+        daily = conn.execute(
+            """
+            select (created_at at time zone 'utc')::date as day, count(*),
+                   coalesce(sum(cost_usd), 0),
+                   percentile_cont(0.5)  within group (order by total_ms),
+                   percentile_cont(0.95) within group (order by total_ms)
+            from queries
+            where created_at > now() - make_interval(days => %(days)s)
+            group by 1 order by 1
+            """, params).fetchall()
+        fb = conn.execute(
+            """
+            select count(*) filter (where rating = 1), count(*) filter (where rating = -1)
+            from feedback
+            where created_at > now() - make_interval(days => %(days)s)
+            """, params).fetchone()
+    from common.config import LLM_PRICE_IN_PER_M, LLM_PRICE_OUT_PER_M
+    return {
+        "days": days,
+        "queries": s[0],
+        "cost_total_usd": _num(s[1], 6),
+        "cost_per_query_usd": _num(s[2], 6),
+        "latency_ms": {"p50": _num(s[3], 0), "p95": _num(s[4], 0),
+                       "first_token_p50": _num(s[5], 0), "first_token_p95": _num(s[6], 0),
+                       "retrieval_avg": _num(s[7], 0)},
+        "tokens": {"input": s[8], "output": s[9]},
+        "not_found_rate": _num(s[10], 4),
+        "feedback": {"up": fb[0], "down": fb[1]},
+        "prices_configured": bool(LLM_PRICE_IN_PER_M or LLM_PRICE_OUT_PER_M),
+        "daily": [{"day": d.isoformat(), "queries": n, "cost_usd": _num(c, 6),
+                   "p50_ms": _num(p50, 0), "p95_ms": _num(p95, 0)}
+                  for d, n, c, p50, p95 in daily],
+    }
+
+
+def recent_queries(limit: int = 50) -> list[dict]:
+    with get_pool().connection() as conn:
+        rows = conn.execute(
+            """
+            select q.id, q.created_at, q.question, q.found, q.retrieval, q.model,
+                   q.input_tokens, q.output_tokens, q.cost_usd, q.retrieval_ms,
+                   q.first_token_ms, q.total_ms,
+                   (select rating from feedback f where f.query_id = q.id
+                    order by f.created_at desc limit 1)
+            from queries q
+            order by q.created_at desc
+            limit %s
+            """, (limit,)).fetchall()
+    keys = ["query_id", "created_at", "question", "found", "retrieval", "model", "input_tokens",
+            "output_tokens", "cost_usd", "retrieval_ms", "first_token_ms", "total_ms", "rating"]
+    return [dict(zip(keys, r)) | {"query_id": str(r[0]), "created_at": r[1].isoformat()}
+            for r in rows]

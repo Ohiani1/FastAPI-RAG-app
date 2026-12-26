@@ -1,14 +1,15 @@
 # Ask the FastAPI Docs
 
+[![CI](https://github.com/<your-github-user>/FastAPI-RAG-app/actions/workflows/ci.yml/badge.svg)](https://github.com/<your-github-user>/FastAPI-RAG-app/actions/workflows/ci.yml)
+
 A support assistant that answers FastAPI questions using only the official documentation,
 cites the exact doc section for every claim, and says "I couldn't find this in the docs"
 instead of guessing. Built for developers who'd otherwise dig through docs pages and GitHub Discussions.
 
-> **Status:** working end to end: ingestion, retrieval, streaming answers with citations,
-> feedback, and a public demo. Next up: admin page for cost, latency and feedback.
+> **Status:** deployed on AWS (Docker on EC2 behind CloudFront), with CI that runs the tests
+> and the retrieval eval on every push, and an admin page for cost, latency and feedback.
 
-**Live demo:** https://askdocs-web.onrender.com  (free hosting: the first question after a
-quiet period can take about a minute while the API wakes up)
+**Live demo:** https://<your-distribution>.cloudfront.net
 
 ## How it works
 
@@ -17,8 +18,8 @@ FastAPI repo (docs/en + docs_src)
   -> ingest: resolve code includes, clean MkDocs markup, chunk at H2/H3 headings
   -> embed (text-embedding-3-small) -> Postgres + pgvector (Supabase)
 
-Browser (Next.js, static)            FastAPI (Render)                     Postgres
-  question + last 3 turns  ------->  POST /ask/stream
+Browser (Next.js on S3)              FastAPI in Docker (EC2)              Postgres (Supabase)
+  question + last 3 turns  ------->  POST /api/ask/stream   (via CloudFront)
                                       embed question (+ previous question for follow-ups)
                                       retrieve top chunks  <----------->  chunks (pgvector)
                                       (optional) rerank with Cohere
@@ -26,7 +27,8 @@ Browser (Next.js, static)            FastAPI (Render)                     Postgr
   sources panel      <--- sources ---
   streaming answer   <--- tokens ---  LLM with numbered excerpts
   citation chips     <--- done ------ citations, latency  ------------->  queries (log)
-  thumbs up / down   ------------->  POST /feedback  ------------------>  feedback
+  thumbs up / down   ------------->  POST /api/feedback  -------------->  feedback
+  admin page         <------------->  GET /api/admin/stats  <---------->  queries + feedback
 ```
 - 144 docs pages -> 1,056 heading-based chunks (~248k tokens; full embedding cost about $0.005)
 - Each chunk stores page, heading path, URL with anchor, and the docs commit SHA
@@ -50,7 +52,7 @@ Browser (Next.js, static)            FastAPI (Render)                     Postgr
 
 Measured: retrieval hit@k and MRR against the expected pages; answer quality scored by an
 LLM judge (Claude Sonnet) on relevance, groundedness and citations, plus whether unanswerable
-questions are correctly declined. Hand spot-checks: agreed with the judge on [10/10] verdicts.
+questions are correctly declined. Hand spot-checks: agreed with the judge on [X/10] verdicts.
 
 ### Results
 
@@ -94,34 +96,27 @@ throttling and doesn't reflect real latency. Cost excludes Cohere fees (free on 
 
 ## What broke and how I fixed it
 
+Five of the twelve failures in the [full log](docs/what-broke.md):
+
 1. **Code examples were missing from chunks.** FastAPI docs pull code in with
    `{* ../../docs_src/... *}` includes, so naive chunking dropped every example.
    The chunker now resolves includes, including `ln[...]` line ranges.
-2. **Retrieval found the right page, but the model still refused.** In the first
-   10-question run, 3 questions retrieved the expected page yet got "couldn't find this."
-   The prompt said to refuse unless the excerpts fully answered the question, so the model
-   gave up whenever they answered only part of it. I changed the prompt to answer what the
-   excerpts support, cite it, and say what's missing. Answers stopped being all-or-nothing:
-   the model now gives the documented part and states the gap.
-3. **Hybrid search made top-1 ranking worse.** I expected keyword search to help with
-   exact API names like `Depends`. It didn't, because Postgres full-text ranking has no IDF
-   (see above). Instead of tuning it further, I measured the reranker separately and
-   found it gave the gain hybrid didn't.
-4. **The LLM judge's replies were being cut off.** With a 300-token output limit, longer
-   explanations truncated the JSON, and unparseable replies counted as failures (8 of 40 in
-   one run). Fixed with a larger limit, a shorter requested reason, automatic retries, and a
-   `rejudge` script that re-scores a saved run without regenerating answers.
-5. **The Cohere trial key's rate limit crashed eval runs.** Trial keys allow 10 rerank
-   calls per minute, and the eval runs 4 questions in parallel. Added a client-side throttle
-   (9 calls/min) plus retry with backoff. Side effect: latency from those runs isn't usable.
-6. **A similarity threshold for "I don't know" would have blocked real questions.** The
-   plan was to refuse when the best chunk's cosine similarity is low. On the eval set, the
-   two groups overlap: unanswerable questions scored 0.42–0.58, and answerable ones went as
-   low as 0.37. A cutoff of 0.55 would catch 8 of 9 unanswerable questions but block 12 of 40
-   answerable ones. The prompt already declined all 9 unanswerable questions, so the
-   threshold is now only a floor (0.30) that skips the LLM call for clearly off-topic
-   questions. `eval/calibrate_threshold.py` shows this tradeoff for any run, and now that
-   reranker scores are logged, it can test a threshold on those too.
+2. **A page-level "hit" hid a chunk-level miss.** For "What status code does FastAPI return
+   when the body is too large?", the right page was in the top 6, but not the section that
+   says 413, so the answer said the docs don't cover it. The reranker put that section
+   first, and across the set lifted hit@1 from 58% to 70% and answer pass from 68% to 75%.
+3. **The LLM judge's replies were being cut off.** With a 300-token output limit, long
+   explanations truncated the JSON, and unparseable replies counted as failures (8 of 40
+   in one run). Fixed with a larger limit, retries, an error count in every run, and a
+   `rejudge` script; the hybrid run went from 45% to 57% after re-judging.
+4. **A similarity threshold for "I don't know" would have blocked real questions.**
+   Unanswerable questions scored 0.42–0.58 and answerable ones as low as 0.37, so a cutoff
+   that caught 8 of 9 unanswerable questions also blocked 12 of 40 real ones. The prompt
+   already declined all 9, so the threshold is only a floor (0.30) for off-topic questions.
+5. **A CORS error that wasn't about CORS.** The deployed site reported a missing
+   `Access-Control-Allow-Origin` header, but `curl` showed `x-render-routing: no-server`:
+   the frontend was calling the wrong API URL. Browsers report any failed preflight as
+   CORS. Now the site and API share one origin behind CloudFront, so there's no CORS at all.
 
 ## Cost and latency
 
@@ -130,7 +125,11 @@ throttling and doesn't reflect real latency. Cost excludes Cohere fees (free on 
 - **Latency (eval, no reranker):** p50 3.1 s, p95 5.7 s for the complete answer. Most of it
   is LLM generation; retrieval is typically under 0.6 s. In the app the answer streams, so
   text starts appearing before it's complete; time to first token is logged for every query.
-- An admin page with live cost and p50/p95 is planned.
+- **Live numbers:** every answer is logged with tokens, cost, time to first token and total
+  time. The admin page (`/admin/`, behind a token) shows cost per answer, p50/p95 latency,
+  daily volume, the "not in the docs" rate and recent feedback for any period.
+- **Hosting:** about $13 a month on AWS (t3.micro, Elastic IP, disk; CloudFront and S3 cost
+  cents at demo traffic). See [docs/deploy-aws.md](docs/deploy-aws.md).
 
 ## Tradeoffs
 
@@ -148,9 +147,13 @@ throttling and doesn't reflect real latency. Cost excludes Cohere fees (free on 
 - **Follow-up questions:** a follow-up like "and for routers?" is retrieved together with
   the previous question instead of being rewritten by an LLM. It costs nothing extra; an
   LLM rewrite would handle topic changes better at the cost of another call per question.
-- **Static frontend:** the Next.js app is exported as static files and calls the API
-  directly, so it's free to host and has no server of its own. The API has a per-IP rate
-  limit (20 questions per 10 minutes) because a public demo spends real API credits.
+- **Static frontend on the same origin:** the Next.js app is exported as static files in S3,
+  and CloudFront sends `/api/*` to the API, so there's no frontend server and no CORS. The
+  API has a per-IP rate limit (20 questions per 10 minutes), keyed on CloudFront's viewer
+  address so it can't be dodged with a forged `X-Forwarded-For`.
+- **One EC2 instance instead of ECS or a load balancer:** App Runner closed to new customers
+  in 2026, and ECS Express Mode's load balancer would cost more than the instance. The trade
+  is a few seconds of downtime per deploy and no automatic failover, which is fine for a demo.
 - **No LangChain or LlamaIndex:** the pipeline is a few hundred lines I can trace and
   debug step by step.
 - **At 100x scale:** true BM25 (e.g. ParadeDB `pg_search`) if keyword search is revisited;
@@ -160,30 +163,48 @@ throttling and doesn't reflect real latency. Cost excludes Cohere fees (free on 
 
 ## Run it locally
 
+**With Docker** (Postgres + pgvector, the API and the frontend):
+
 ```bash
 git clone <your repo> && cd FastAPI-RAG-app
+cp .env.example .env            # add your OpenAI and Anthropic keys
+docker compose up --build -d    # http://localhost:3000, admin at /admin/
+docker compose --profile tools run --rm tools ./scripts/fetch_docs.sh
+docker compose --profile tools run --rm tools python -m ingest.load
+docker compose --profile tools run --rm tools python -m eval.run_eval
+```
+
+**Without Docker:**
+
+```bash
 python -m venv .venv && source .venv/bin/activate
-pip install -r requirements.txt
-cp .env.example .env            # add DATABASE_URL and API keys (OpenAI, Anthropic, Cohere)
-git clone --filter=blob:none --sparse https://github.com/fastapi/fastapi.git data/fastapi
-(cd data/fastapi && git sparse-checkout set docs/en docs_src)
+pip install -r requirements.txt -r requirements-dev.txt
+cp .env.example .env            # add DATABASE_URL and API keys
+./scripts/fetch_docs.sh         # FastAPI docs at the commit in .docs-commit
 python -m ingest.load           # chunk, embed, load
 python -m uvicorn api.main:app --reload            # API on http://localhost:8000
-
-# in a second terminal
 cd web && cp .env.example .env.local && npm install && npm run dev   # http://localhost:3000
 
-# evaluation
-python -m eval.run_eval                                          # retrieval only
+pytest                                                           # unit tests
+python -m eval.run_eval                                          # retrieval eval
 python -m eval.run_eval --reranker cohere --judge --label "..."  # full judged run
 python -m eval.run_eval --report                                 # results table
 ```
 
-## Deploy
+## CI and deployment
 
-`render.yaml` defines both services, so Render can create them in one step (New ->
-Blueprint). The API is a free Python web service; the frontend is a free static site.
-Feedback can be reviewed with `GET /admin/feedback` and the `X-Admin-Token` header.
+- **CI** (`.github/workflows/ci.yml`, every push and pull request): unit tests, frontend
+  typecheck and build, all three Docker images built and the API container smoke-tested,
+  and the retrieval eval against a fresh pgvector database with the pinned docs. The eval
+  fails the build if hit@5 drops below 70% or MRR below 0.60, and posts its results table
+  on the run's summary page.
+- **Judged eval** (`eval-judged.yml`): the full eval with the LLM judge, started by hand
+  because it costs real API credits.
+- **Deploy** (`deploy.yml`, after CI passes on `main`): builds the API image and pushes it to
+  ECR, restarts the container on EC2 through SSM Run Command, uploads the site to S3,
+  invalidates CloudFront, and checks the live URL. AWS access uses GitHub's OIDC token
+  (no stored AWS keys), and the infrastructure is one CloudFormation template
+  (`infra/aws.yaml`). Step-by-step setup: [docs/deploy-aws.md](docs/deploy-aws.md).
 
 The public demo runs **vector search without the reranker**: the Cohere trial key is
 rate-limited and not meant for production use. With a production key, setting
