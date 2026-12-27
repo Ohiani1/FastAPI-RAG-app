@@ -1,6 +1,6 @@
 # Ask the FastAPI Docs
 
-[![CI](https://github.com/<your-github-user>/FastAPI-RAG-app/actions/workflows/ci.yml/badge.svg)](https://github.com/<your-github-user>/FastAPI-RAG-app/actions/workflows/ci.yml)
+[![CI](https://github.com/Ohiani1/FastAPI-RAG-app/actions/workflows/ci.yml/badge.svg)](https://github.com/Ohiani1/FastAPI-RAG-app/actions/workflows/ci.yml)
 
 A support assistant that answers FastAPI questions using only the official documentation,
 cites the exact doc section for every claim, and says "I couldn't find this in the docs"
