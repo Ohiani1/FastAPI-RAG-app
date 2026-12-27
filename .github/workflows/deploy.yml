@@ -1,0 +1,118 @@
+# Deploys to AWS after CI passes on main (or when started by hand):
+#   api  - build the API image, push it to ECR, and restart the container on EC2 via SSM
+#   web  - build the static site, upload it to S3, and refresh CloudFront
+#   check - call the live site and API through CloudFront
+#
+# AWS access uses GitHub's OIDC token and the stack's DeployRole; no AWS keys are stored in
+# GitHub. Set these repository variables (Settings -> Secrets and variables -> Actions ->
+# Variables) from the CloudFormation stack outputs: AWS_REGION, AWS_ROLE_ARN,
+# ECR_REPOSITORY_URI, EC2_INSTANCE_ID, WEB_BUCKET, CLOUDFRONT_DISTRIBUTION_ID, SITE_URL.
+name: Deploy
+
+on:
+  workflow_run:
+    workflows: [CI]
+    types: [completed]
+    branches: [main]
+  workflow_dispatch:
+
+concurrency:
+  group: deploy
+  cancel-in-progress: false
+
+permissions:
+  id-token: write   # to request the OIDC token for AWS
+  contents: read
+
+jobs:
+  api:
+    if: github.event_name == 'workflow_dispatch' || github.event.workflow_run.conclusion == 'success'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ github.event.workflow_run.head_sha || github.sha }}
+      - uses: aws-actions/configure-aws-credentials@v6
+        with:
+          role-to-assume: ${{ vars.AWS_ROLE_ARN }}
+          aws-region: ${{ vars.AWS_REGION }}
+      - uses: aws-actions/amazon-ecr-login@v2
+      - uses: docker/setup-buildx-action@v4
+      - name: Build and push the API image
+        uses: docker/build-push-action@v7
+        with:
+          context: .
+          target: api
+          push: true
+          tags: |
+            ${{ vars.ECR_REPOSITORY_URI }}:${{ github.event.workflow_run.head_sha || github.sha }}
+            ${{ vars.ECR_REPOSITORY_URI }}:latest
+          cache-from: type=gha,scope=api
+          cache-to: type=gha,scope=api,mode=max
+      - name: Restart the container on EC2
+        env:
+          INSTANCE_ID: ${{ vars.EC2_INSTANCE_ID }}
+        run: |
+          cmd_id=$(aws ssm send-command \
+            --instance-ids "$INSTANCE_ID" \
+            --document-name AWS-RunShellScript \
+            --comment "deploy ${GITHUB_SHA::7}" \
+            --parameters 'commands=["/usr/local/bin/askdocs-deploy"]' \
+            --query Command.CommandId --output text)
+          echo "SSM command: $cmd_id"
+          status=0
+          aws ssm wait command-executed --command-id "$cmd_id" --instance-id "$INSTANCE_ID" || status=$?
+          aws ssm get-command-invocation --command-id "$cmd_id" --instance-id "$INSTANCE_ID" \
+            --query '[Status, StandardOutputContent, StandardErrorContent]' --output text
+          exit $status
+
+  web:
+    if: github.event_name == 'workflow_dispatch' || github.event.workflow_run.conclusion == 'success'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ github.event.workflow_run.head_sha || github.sha }}
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+      - name: Build the static site
+        working-directory: web
+        env:
+          NEXT_PUBLIC_API_URL: /api     # same origin: CloudFront sends /api/* to EC2
+        run: npm ci && npm run build
+      - uses: aws-actions/configure-aws-credentials@v6
+        with:
+          role-to-assume: ${{ vars.AWS_ROLE_ARN }}
+          aws-region: ${{ vars.AWS_REGION }}
+      - name: Upload to S3 and refresh CloudFront
+        env:
+          BUCKET: ${{ vars.WEB_BUCKET }}
+          DISTRIBUTION: ${{ vars.CLOUDFRONT_DISTRIBUTION_ID }}
+        run: |
+          # Hashed build assets never change, so browsers can cache them for a year.
+          aws s3 sync web/out/_next/static "s3://$BUCKET/_next/static" \
+            --cache-control "public,max-age=31536000,immutable"
+          # Everything else (HTML) is re-checked after a minute.
+          aws s3 sync web/out "s3://$BUCKET" --delete --exclude "_next/static/*" \
+            --cache-control "public,max-age=60"
+          aws cloudfront create-invalidation --distribution-id "$DISTRIBUTION" --paths "/*" \
+            --query Invalidation.Id --output text
+
+  check:
+    needs: [api, web]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Site and API respond through CloudFront
+        env:
+          SITE_URL: ${{ vars.SITE_URL }}
+        run: |
+          for i in $(seq 1 20); do
+            curl -sf "$SITE_URL/api/health" && break
+            sleep 6
+          done
+          curl -sf "$SITE_URL/api/health"
+          curl -sf "$SITE_URL/" | grep -q "Ask the FastAPI docs"
+          curl -sf "$SITE_URL/api/meta"
