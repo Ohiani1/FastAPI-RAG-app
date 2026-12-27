@@ -28,6 +28,8 @@ Metrics
 import argparse
 import csv
 import json
+import os
+import sys
 import statistics
 import time
 from concurrent.futures import ThreadPoolExecutor
@@ -236,6 +238,10 @@ def main() -> None:
                     help="retrieval mode (default from RETRIEVAL_MODE in .env)")
     ap.add_argument("--reranker", choices=["none", "cohere", "bge"], default=RERANKER,
                     help="reranker (default from RERANKER in .env)")
+    # Regression gates for CI: exit with an error if a metric falls below these.
+    ap.add_argument("--min-hit5", type=float, help="fail if hit@5 is below this (0-1)")
+    ap.add_argument("--min-mrr", type=float, help="fail if MRR is below this")
+    ap.add_argument("--min-pass", type=float, help="fail if judge answer pass is below this (0-1)")
     args = ap.parse_args()
     retrieval = args.mode + ("" if args.reranker == "none" else
                              f"+{args.reranker}:{RERANK_MODEL or 'default'}")
@@ -275,6 +281,46 @@ def main() -> None:
     if args.label:
         record_run(args.label, retrieval, m, out)
         print(f"recorded as '{args.label}' in {RUNS_CSV}  (see it with --report)")
+
+    failures = check_gates(m, args)
+    write_github_summary(m, retrieval, failures)
+    if failures:
+        print("\nREGRESSION: " + "; ".join(failures))
+        sys.exit(1)
+
+
+def check_gates(m: dict, args) -> list[str]:
+    failures = []
+    for flag, key, label in (("min_hit5", "hit@5", "hit@5"), ("min_mrr", "mrr", "MRR"),
+                             ("min_pass", "answer_pass", "answer pass")):
+        floor = getattr(args, flag)
+        if floor is not None and m.get(key) is not None and m[key] < floor:
+            failures.append(f"{label} {m[key]:.3f} < required {floor:.3f}")
+    return failures
+
+
+def write_github_summary(m: dict, retrieval: str, failures: list[str]) -> None:
+    """In GitHub Actions, show the results as a table on the run's summary page."""
+    path = os.environ.get("GITHUB_STEP_SUMMARY")
+    if not path:
+        return
+    rows = [("Questions", f"{m['n_answerable']} answerable + {m['n_unanswerable']} unanswerable"),
+            ("Retrieval", retrieval)]
+    rows += [(f"hit@{k}", fmt(m[f'hit@{k}'])) for k in KS]
+    rows.append(("MRR", fmt(m["mrr"], "num")))
+    for key, label, kind in (("answer_pass", "Answer pass", "pct"),
+                             ("groundedness", "Groundedness", "num"),
+                             ("correct_decline", "Correct declines", "pct"),
+                             ("p50_ms", "p50 latency", "ms"), ("p95_ms", "p95 latency", "ms"),
+                             ("cost_per_query", "Cost per query", "usd")):
+        if m.get(key) is not None:
+            rows.append((label, fmt(m[key], kind)))
+    lines = ["## Eval results", "", "| Metric | Value |", "|---|---|"]
+    lines += [f"| {a} | {b} |" for a, b in rows]
+    lines.append("")
+    lines.append("**Regression:** " + "; ".join(failures) if failures else "All gates passed.")
+    with open(path, "a") as f:
+        f.write("\n".join(lines) + "\n")
 
 
 if __name__ == "__main__":

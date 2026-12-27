@@ -1,5 +1,7 @@
 import type { ChatMessage, Meta, Source } from "./types";
 
+// Full URL (e.g. https://askdocs-api.onrender.com) or a same-origin path ("/api") when the site
+// and API sit behind one proxy (CloudFront in production, nginx in docker-compose).
 export const API_URL = (process.env.NEXT_PUBLIC_API_URL || "http://localhost:8000").replace(/\/$/, "");
 
 type StreamHandlers = {
@@ -95,4 +97,17 @@ export async function fetchMeta(): Promise<Meta | null> {
   } catch {
     return null;
   }
+}
+
+/** GET an admin endpoint. Throws "unauthorized" when the token is wrong. */
+export async function adminGet<T>(path: string, token: string): Promise<T> {
+  let res: Response;
+  try {
+    res = await fetch(`${API_URL}${path}`, { headers: { "X-Admin-Token": token } });
+  } catch {
+    throw new Error(UNREACHABLE);
+  }
+  if (res.status === 404) throw new Error("unauthorized");
+  if (!res.ok) throw new Error(await errorMessage(res));
+  return res.json();
 }

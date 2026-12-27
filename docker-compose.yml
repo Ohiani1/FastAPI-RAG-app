@@ -1,4 +1,15 @@
-# Local dev database (optional). The default setup uses Supabase via DATABASE_URL in .env.
+# Local stack: Postgres + pgvector, the API, and the frontend behind nginx.
+#
+#   docker compose up --build                         # http://localhost:3000
+#   docker compose --profile tools run --rm tools ./scripts/fetch_docs.sh
+#   docker compose --profile tools run --rm tools python -m ingest.load
+#   docker compose --profile tools run --rm tools python -m eval.run_eval
+#
+# Keys come from .env. DATABASE_URL is replaced with the local database; to use Supabase
+# instead, set COMPOSE_DATABASE_URL in your shell or .env.
+
+x-database-url: &database-url ${COMPOSE_DATABASE_URL:-postgresql://rag:rag@db:5432/askdocs}
+
 services:
   db:
     image: pgvector/pgvector:pg17
@@ -10,6 +21,54 @@ services:
       - "5432:5432"
     volumes:
       - pgdata:/var/lib/postgresql/data
-      - ./docs/init.sql:/docker-entrypoint-initdb.d/init.sql
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U rag -d askdocs"]
+      interval: 3s
+      timeout: 3s
+      retries: 20
+
+  api:
+    build:
+      context: .
+      target: api
+    env_file:
+      - path: .env
+        required: false
+    environment:
+      DATABASE_URL: *database-url
+    ports:
+      - "8000:8000"
+    depends_on:
+      db:
+        condition: service_healthy
+
+  web:
+    build:
+      context: ./web
+      args:
+        NEXT_PUBLIC_API_URL: /api
+    ports:
+      - "3000:80"
+    depends_on:
+      - api
+
+  # One-off jobs: fetching docs, ingestion, evaluation. Not started by `up`.
+  tools:
+    profiles: ["tools"]
+    build:
+      context: .
+      target: tools
+    env_file:
+      - path: .env
+        required: false
+    environment:
+      DATABASE_URL: *database-url
+    volumes:
+      - ./data:/app/data
+      - ./eval:/app/eval
+    depends_on:
+      db:
+        condition: service_healthy
+
 volumes:
   pgdata:
