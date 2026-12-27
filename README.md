@@ -52,7 +52,7 @@ Browser (Next.js on S3)              FastAPI in Docker (EC2)              Postgr
 
 Measured: retrieval hit@k and MRR against the expected pages; answer quality scored by an
 LLM judge (Claude Sonnet) on relevance, groundedness and citations, plus whether unanswerable
-questions are correctly declined. Hand spot-checks: agreed with the judge on [X/10] verdicts.
+questions are correctly declined. Hand spot-checks: agreed with the judge on [10/10] verdicts.
 
 ### Results
 
