@@ -58,8 +58,15 @@ aws cloudformation deploy --region us-east-2 \
   --capabilities CAPABILITY_IAM \
   --parameter-overrides \
       GitHubRepo=<your-github-user>/FastAPI-RAG-app \
+      GitHubOwnerId=<owner-id> \
+      GitHubRepoId=<repo-id> \
       CloudFrontPrefixListId=pl-xxxxxxxx
 ```
+GitHub may sign its deploy tokens with your account's and repo's numeric IDs
+(`repo:owner@123/repo@456:ref:refs/heads/main`) instead of just their names, so the
+role accepts both forms. Get the two IDs with
+`gh api repos/<owner>/FastAPI-RAG-app --jq '.owner.id, .id'`, or open
+`https://api.github.com/repos/<owner>/FastAPI-RAG-app` and read `owner.id` and `id`.
 This takes 5–10 minutes (most of it is CloudFront). If the stack fails with "Provider with
 url https://token.actions.githubusercontent.com already exists", your account already has
 GitHub's OIDC provider: add `CreateGitHubOidcProvider=false` and run it again.

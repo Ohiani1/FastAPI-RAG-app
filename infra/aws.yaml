@@ -15,6 +15,19 @@ Parameters:
     Type: String
     AllowedPattern: "[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+"
     Description: owner/repo allowed to deploy, e.g. octocat/FastAPI-RAG-app
+  GitHubOwnerId:
+    Type: String
+    Default: ""
+    AllowedPattern: "[0-9]*"
+    Description: >
+      Numeric ID of the repo owner. GitHub's OIDC subject can include it
+      (repo:owner@ID/repo@ID:...). Find it with: gh api repos/OWNER/REPO --jq .owner.id
+  GitHubRepoId:
+    Type: String
+    Default: ""
+    AllowedPattern: "[0-9]*"
+    Description: >
+      Numeric ID of the repo. Find it with: gh api repos/OWNER/REPO --jq .id
   CreateGitHubOidcProvider:
     Type: String
     AllowedValues: ["true", "false"]
@@ -329,7 +342,15 @@ Resources:
               StringEquals:
                 token.actions.githubusercontent.com:aud: sts.amazonaws.com
                 # Only workflows running on the main branch of this repo can deploy.
-                token.actions.githubusercontent.com:sub: !Sub "repo:${GitHubRepo}:ref:refs/heads/main"
+                # GitHub sends the subject in one of two forms: the classic one, or
+                # one with immutable owner and repo IDs (repo:owner@123/repo@456:...).
+                # Both are listed; either one matching is enough.
+                token.actions.githubusercontent.com:sub:
+                  - !Sub "repo:${GitHubRepo}:ref:refs/heads/main"
+                  - !Sub
+                    - "repo:${Owner}@${GitHubOwnerId}/${Repo}@${GitHubRepoId}:ref:refs/heads/main"
+                    - Owner: !Select [0, !Split ["/", !Ref GitHubRepo]]
+                      Repo: !Select [1, !Split ["/", !Ref GitHubRepo]]
       Policies:
         - PolicyName: deploy
           PolicyDocument:
